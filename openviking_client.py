@@ -123,8 +123,8 @@ class OpenVikingClient:
         
         if not _SYNC_OPENVIKING_AVAILABLE:
             logger.warning(
-                f"SyncOpenViking not available. OpenVikingClient initialized in degraded mode. "
-                f"Methods will return None/empty lists."
+                "SyncOpenViking not available. OpenVikingClient initialized in degraded mode. "
+                "Methods will return None/empty lists."
             )
             return
         
@@ -192,7 +192,9 @@ class OpenVikingClient:
             Resource ID string if successful, None otherwise.
         """
         if self._client is None:
-            logger.warning(f"Cannot add_resource: SyncOpenViking client not available. Path: {path}")
+            # OpenViking wyłączony/degradowany — ciche pominięcie zapisu.
+            # Ostrzeżenie per plik zasypywało log przy każdym skanie.
+            logger.debug(f"add_resource pominięty (OpenViking niedostępny): {path}")
             return None
         
         # Security: Block path traversal and null-byte attacks before reaching SyncOpenViking
