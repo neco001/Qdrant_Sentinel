@@ -150,7 +150,11 @@ class QdrantSentinel:
 
     def get_collection_name(self, project_path: Path) -> str:
         """Derive collection name from project path for human readability."""
-        return f"qdr-{project_path.name.lower()}"
+        name = project_path.name.lower()
+        # Katalog gałęzi (np. .../legalito/develop) nie niesie nazwy projektu.
+        if name in {"develop", "main", "master"} and project_path.parent.name:
+            name = project_path.parent.name.lower()
+        return f"qdr-{name}"
 
     def should_ignore(self, path: Path, project_root: Path) -> bool:
         """Check if file should be ignored based on various ignore files."""
