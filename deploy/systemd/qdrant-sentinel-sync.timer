@@ -1,0 +1,10 @@
+[Unit]
+Description=Pull new commits into the Sentinel checkouts every 5 minutes
+
+[Timer]
+OnBootSec=1min
+OnUnitActiveSec=5min
+Persistent=true
+
+[Install]
+WantedBy=timers.target

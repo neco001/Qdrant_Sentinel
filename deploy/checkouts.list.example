@@ -1,0 +1,5 @@
+# Copy to ~/sentinel/checkouts.list. One dedicated indexing clone per line.
+# These directories are reset with `git reset --hard` every 5 minutes - never list a working repo.
+# Keep the same paths in projects.json (watch_paths).
+/home/USER/indeks/myproject/main
+/home/USER/indeks/otherproject/develop
