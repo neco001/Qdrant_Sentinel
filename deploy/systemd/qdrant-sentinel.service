@@ -1,0 +1,19 @@
+[Unit]
+Description=Qdrant Sentinel - background code indexer
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# Assumes the repo is cloned to ~/sentinel and `uv sync` was run there.
+WorkingDirectory=%h/sentinel
+# Embedding / Qdrant settings (QDRANT_URL, EMBEDDING_*). Change the path if you keep them elsewhere.
+EnvironmentFile=%h/sentinel/.env
+Environment=PYTHONUNBUFFERED=1
+ExecStart=%h/sentinel/.venv/bin/python sentinel.py
+Restart=always
+RestartSec=30
+MemoryMax=4G
+
+[Install]
+WantedBy=default.target

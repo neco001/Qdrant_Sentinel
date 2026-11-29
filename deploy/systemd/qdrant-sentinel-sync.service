@@ -1,0 +1,9 @@
+[Unit]
+Description=Update the dedicated checkouts indexed by Qdrant Sentinel
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=%h/sentinel/deploy/sync_checkouts.sh
+TimeoutStartSec=300

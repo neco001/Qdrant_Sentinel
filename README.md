@@ -250,6 +250,10 @@ The Sentinel continues to operate if OpenViking is unavailable, falling back to 
 
 ---
 
+## Running on Linux
+
+A systemd user service, a timer that keeps dedicated checkouts up to date and an install guide live in [`docs/linux-systemd.md`](docs/linux-systemd.md) and `deploy/`.
+
 ## Unified MCP Server Integration
 
 For production-grade AI agent integration, see the [Unified Qdrant MCP Server specification](.PLAN/UNIFIED_MCP_SPEC.md).
