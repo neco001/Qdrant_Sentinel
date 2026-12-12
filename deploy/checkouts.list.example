@@ -1,5 +1,8 @@
-# Copy to ~/sentinel/checkouts.list. One dedicated indexing clone per line.
-# These directories are reset with `git reset --hard` every 5 minutes - never list a working repo.
-# Keep the same paths in projects.json (watch_paths).
+# OPTIONAL override for deploy/sync_checkouts.sh, copied to ~/sentinel/checkouts.list.
+# The timer syncs watch_paths from ~/sentinel/projects.json; use this file only for a checkout
+# that has no projects.json entry. Paths are unioned, so anything listed here is also synced.
+# One absolute path per line, '#' starts a comment.
+# These directories are reset with `git reset --hard` every 5 minutes - never list a working repo
+# (~/repos, ~/worktrees and .claude/worktrees are refused by the script anyway).
 /home/USER/indeks/myproject/main
 /home/USER/indeks/otherproject/develop

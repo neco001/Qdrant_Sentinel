@@ -22,9 +22,18 @@ loginctl enable-linger "$USER"                # start at boot, without logging i
 ## Dedicated checkouts
 
 Sentinel indexes whatever lies in a watched directory, so do not point it at a working tree.
-Create a clean clone per project/branch (`git clone --branch main --single-branch ...`),
-list it in `projects.json` (`watch_paths`) and in `checkouts.list`. The timer pulls new commits
-every 5 minutes and Sentinel re-indexes the changed files.
+Create a clean clone per project/branch (`git clone --branch main --single-branch ...`) and add
+it to `projects.json` (`watch_paths`). The timer pulls new commits every 5 minutes and Sentinel
+re-indexes the changed files.
+
+The timer reads `watch_paths`, so registering a project there is enough. `checkouts.list`
+(`SENTINEL_CHECKOUTS`) is an optional extra list - use it only for a checkout that has no
+`projects.json` entry. Paths under `~/repos`, `~/worktrees` or `.claude/worktrees` are refused:
+the timer runs `git reset --hard` and must never reach a repository someone edits.
+
+Until 2026-12-12 the two lists had to be maintained by hand and the script exited 2 without
+`checkouts.list`; a project missing there stayed frozen (szambonauci: 50 commits behind, timer
+green, `qdrant-find` serving a stale index). Tests: `tests/test_sync_checkouts.py`.
 
 The collection name is derived from the directory name; for `<project>/main`
 or `<project>/develop` it is `qdr-<project>`.
@@ -32,7 +41,7 @@ or `<project>/develop` it is `qdr-<project>`.
 ## Adding a project
 
 1. Clone it into a dedicated directory.
-2. Add the path to `projects.json` and to `checkouts.list`.
+2. Add the path to `projects.json` (`watch_paths`).
 3. `systemctl --user restart qdrant-sentinel`
 
 ## Operating
