@@ -1,5 +1,21 @@
 # CHANGELOG
 
+## [2026-12-12] Debounce watchdoga liczy się co do akcji, nie tylko co do ścieżki
+
+**Problem (wprowadzone w #7).** `_should_skip` używał klucza `{ścieżka: czas}`, więc para
+zdarzeń DELETED → CREATED dla tej samej ścieżki w oknie 5 s wykonywała tylko usunięcie: wpis
+`file_states` znikał i nic go nie przywracało. Tak robi `git reset --hard` z timera sync, gdy
+nadpisuje plik (unlink + create). Pomiar na kruk: `mv probe.py .swp; mv .swp probe.py` → wiersz
+`1 → 0` i cisza przez 30 s, plik na dysku jest. To samo zjadło `.gitignore` w
+`qdr-sztab_efemerid` i `qdr-ai2b2c` (Sentinel dopisuje do niego, więc reset go nadpisuje).
+
+**Zmiana.** Klucz to `(ścieżka, akcja)` — powtórzone CREATED nadal się zbija, ale DELETED nie
+anuluje CREATED. Dodatkowo `_remove` sprawdza, czy plik już wrócił: jeśli tak, zamiast kasować
+wpoście re-indeksuje (`index_file` i tak pomija ścieżkę o tym samym hashu).
+
+**Testy.** `tests/test_watchdog_events.py`: 10 przypadków, dwa nowe (`delete_then_create`
+i `recreated_file_keeps_its_entry`) czerwone na wersji z #7.
+
 ## [2026-12-12] Watchdog: pliki utworzone i usunięte też trafiają do indeksu
 
 **Problem.** `SentinelHandler` obsługiwał wyłącznie `on_modified`. inotify zgłasza pojawienie

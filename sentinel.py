@@ -737,7 +737,12 @@ class SentinelHandler(FileSystemEventHandler):
 
     def __init__(self, sentinel: QdrantSentinel):
         self.sentinel = sentinel
-        self.last_modified_times = {}  # Debounce tracking: {file_path_str: last_triggered_time}
+        # Debounce tracking: {(file_path_str, action): last_triggered_time}. The action is
+        # part of the key on purpose: keying by path alone swallowed the CREATED event that
+        # follows a DELETED in the same burst, and the file lost its index entry. Measured on
+        # kruk 2026-12-12: `mv a .swp; mv .swp a` (what `git reset --hard` does to a file it
+        # rewrites) removed the `file_states` row and nothing brought it back.
+        self.last_modified_times = {}
         self._times_lock = threading.Lock()  # inotify delivers events from its own thread
 
     def _project_for(self, path: Path) -> Optional[Path]:
@@ -746,21 +751,21 @@ class SentinelHandler(FileSystemEventHandler):
                 return project_root
         return None
 
-    def _should_skip(self, path_str: str) -> bool:
-        """True when the same path was handled less than DEBOUNCE_SECONDS ago."""
+    def _should_skip(self, path_str: str, action: str) -> bool:
+        """True when the same action for the same path ran less than DEBOUNCE_SECONDS ago."""
         with self._times_lock:
             now = time.time()
-            last = self.last_modified_times.get(path_str)
+            last = self.last_modified_times.get((path_str, action))
             if last is not None and now - last < self.DEBOUNCE_SECONDS:
                 return True
-            self.last_modified_times[path_str] = now
+            self.last_modified_times[(path_str, action)] = now
             return False
 
     def _index(self, path: Path):
         project_root = self._project_for(path)
         if project_root is None:
             return
-        if self._should_skip(str(path)):
+        if self._should_skip(str(path), "index"):
             return
         self.sentinel.index_file(path, project_root)
 
@@ -768,7 +773,12 @@ class SentinelHandler(FileSystemEventHandler):
         project_root = self._project_for(path)
         if project_root is None:
             return
-        if self._should_skip(str(path)):
+        if self._should_skip(str(path), "remove"):
+            return
+        if path.exists():
+            # Unlink + create in one burst: the file is back, so its entry must survive.
+            # Re-indexing is cheap here - `index_file` skips a path whose hash already matches.
+            self.sentinel.index_file(path, project_root)
             return
         self.sentinel.remove_file(path, project_root)
 

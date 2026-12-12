@@ -148,3 +148,33 @@ def test_created_file_that_fails_is_queued_for_retry(tmp_path):
         handler.on_created(event(new))
         assert str(new) in s.pending_failures
         assert [r[0] for r in s.load_failures()] == [str(new)]
+
+
+def test_delete_then_create_in_one_burst_still_indexes(tmp_path):
+    """A path removed and re-added immediately must not fall through the debounce.
+
+    Red before the fix: the debounce was keyed by path only, so the CREATED event that
+    followed DELETED within 5 s was dropped and the file lost its index entry. `git reset
+    --hard` (run every 5 minutes by the sync timer) does exactly this to files it rewrites.
+    """
+    import sentinel
+    stub = MagicMock(watch_paths=[tmp_path])
+    handler = sentinel.SentinelHandler(stub)
+    path = tmp_path / "plik.py"
+    with patch.object(Path, "exists", return_value=False), patch.object(Path, "is_file", return_value=True):
+        handler.on_deleted(event(path))
+        handler.on_created(event(path))
+    stub.remove_file.assert_called_once_with(path, tmp_path)
+    assert stub.index_file.call_count == 1, "the recreated file was swallowed by the debounce"
+
+
+def test_recreated_file_keeps_its_entry_when_delete_arrives_late(tmp_path):
+    """If the file is back by the time DELETED is handled, keep the entry instead of dropping it."""
+    import sentinel
+    stub = MagicMock(watch_paths=[tmp_path])
+    handler = sentinel.SentinelHandler(stub)
+    path = tmp_path / "plik.py"
+    with patch.object(Path, "exists", return_value=True):
+        handler.on_deleted(event(path))
+    stub.remove_file.assert_not_called()
+    stub.index_file.assert_called_once_with(path, tmp_path)
