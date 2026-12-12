@@ -466,6 +466,41 @@ class QdrantSentinel:
             self._record_failure(file_path, collection_name, f"{type(e).__name__}: {e}")
             return False
 
+    def remove_file(self, file_path: Path, project_root: Path) -> bool:
+        """Forget a file that no longer exists: its points and its state rows.
+
+        Without this the index keeps chunks of deleted code forever, and `qdrant-find`
+        returns them as if they were current. Measured on kruk 2026-12-12: two `file_states`
+        rows pointed at paths that were no longer on disk, and their points were still
+        searchable in `qdr-sztab_efemerid`.
+        """
+        try:
+            rel_path = str(file_path.relative_to(project_root))
+        except ValueError:
+            return False
+        collection_name = self.get_collection_name(project_root)
+        try:
+            if self.client.collection_exists(collection_name):
+                # Same shape as the pre-upsert cleanup in `index_file`: a plain Filter is the
+                # selector this client version accepts.
+                self.client.delete(
+                    collection_name=collection_name,
+                    points_selector=models.Filter(
+                        must=[
+                            models.FieldCondition(key="file_path", match=models.MatchValue(value=rel_path)),
+                        ]
+                    ),
+                )
+        except Exception as delete_error:
+            logger.error(f"Could not delete points for {rel_path} from {collection_name}: {delete_error}")
+            return False
+
+        with state_db() as conn:
+            conn.execute("DELETE FROM file_states WHERE file_path = ?", (str(file_path),))
+            conn.execute("DELETE FROM ov_mappings WHERE file_path = ?", (rel_path,))
+        self._clear_failure(file_path)
+        return True
+
     def _record_failure(self, file_path: Path, collection_name: str, reason: str):
         """Remember a file whose indexing attempt failed (in memory and on disk).
 
@@ -687,27 +722,80 @@ class QdrantSentinel:
             print("No valid paths to watch. Sentinel exiting.")
 
 class SentinelHandler(FileSystemEventHandler):
+    """Keeps the index in step with the file system between scans.
+
+    Before 2026-12-12 only `on_modified` was implemented. inotify reports a file that
+    appears as CREATED, not MODIFIED, so a file added after the service started was never
+    indexed until the next restart - no error, no failure entry, just absent from search.
+    Measured: `scripts/gate.sh` from `szambonauci@079cfca` had no `file_states` row until a
+    `touch` (a MODIFIED event) put it there 5 minutes later; `qdr-sztab_efemerid` had 191
+    such files, mostly new `docs/cykl/**` artefacts. Deletions were never handled either,
+    so points of removed code stayed findable.
+    """
+
+    DEBOUNCE_SECONDS = 5
+
     def __init__(self, sentinel: QdrantSentinel):
         self.sentinel = sentinel
         self.last_modified_times = {}  # Debounce tracking: {file_path_str: last_triggered_time}
+        self._times_lock = threading.Lock()  # inotify delivers events from its own thread
+
+    def _project_for(self, path: Path) -> Optional[Path]:
+        for project_root in self.sentinel.watch_paths:
+            if project_root in path.parents:
+                return project_root
+        return None
+
+    def _should_skip(self, path_str: str) -> bool:
+        """True when the same path was handled less than DEBOUNCE_SECONDS ago."""
+        with self._times_lock:
+            now = time.time()
+            last = self.last_modified_times.get(path_str)
+            if last is not None and now - last < self.DEBOUNCE_SECONDS:
+                return True
+            self.last_modified_times[path_str] = now
+            return False
+
+    def _index(self, path: Path):
+        project_root = self._project_for(path)
+        if project_root is None:
+            return
+        if self._should_skip(str(path)):
+            return
+        self.sentinel.index_file(path, project_root)
+
+    def _remove(self, path: Path):
+        project_root = self._project_for(path)
+        if project_root is None:
+            return
+        if self._should_skip(str(path)):
+            return
+        self.sentinel.remove_file(path, project_root)
 
     def on_modified(self, event):
         if not event.is_directory:
+            self._index(Path(event.src_path))
+
+    def on_created(self, event):
+        # Directories are skipped on purpose: the files appearing inside them arrive as
+        # their own CREATED events, and the recursive observer starts watching them.
+        if not event.is_directory:
             path = Path(event.src_path)
-            path_str = str(path)
-            current_time = time.time()
-            debounce_seconds = 5
+            if path.is_file():
+                self._index(path)
 
-            # 5s debounce check (prevent duplicate TOML writes)
-            if path_str in self.last_modified_times and (current_time - self.last_modified_times[path_str] < debounce_seconds):
-                return
+    def on_deleted(self, event):
+        if not event.is_directory:
+            self._remove(Path(event.src_path))
 
-            # Find which project this belongs to
-            for project_root in self.sentinel.watch_paths:
-                if project_root in path.parents:
-                    self.last_modified_times[path_str] = current_time
-                    self.sentinel.index_file(path, project_root)
-                    break
+    def on_moved(self, event):
+        if event.is_directory:
+            return
+        source = Path(event.src_path)
+        destination = Path(getattr(event, "dest_path", "") or "")
+        self._remove(source)
+        if destination.is_file():
+            self._index(destination)
 
 import uuid
 from openviking_client import OpenVikingClient
