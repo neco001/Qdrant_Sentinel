@@ -1,5 +1,26 @@
 # CHANGELOG
 
+## [2026-12-12] Watchdog: pliki utworzone i usunięte też trafiają do indeksu
+
+**Problem.** `SentinelHandler` obsługiwał wyłącznie `on_modified`. inotify zgłasza pojawienie
+się pliku jako CREATED, więc plik dodany po starcie usługi nie wchodził do indeksu **aż do
+restartu** — bez błędu, bez wpisu w `index_failures`, po prostu niewidoczny w `qdrant-find`.
+Pomiar na kruk 12.12.2026: w `qdr-sztab_efemerid` 191 trackowanych plików bez wiersza w
+`file_states` (głównie nowe artefakty `docs/cykl/**`), w `qdr-legalito` 22; w `szambonauci`
+`scripts/gate.sh` (dodany w `079cfca`) dostał wiersz dopiero, kiedy go `touch`nąłem, czyli
+dopiero zdarzenie MODIFIED. Usunięte pliki nie były obsługiwane w drugą stronę: punkty ich
+chunków zostawały w kolekcji i `qdrant-find` zwracał kod, którego już nie ma.
+
+**Zmiana.** `on_created` (plik → `index_file`), `on_deleted` i `on_moved` (stara ścieżka →
+nowa metoda `remove_file`: usunięcie punktów po `payload.file_path` względnym oraz wierszy
+`file_states` i `ov_mappings`), wspólny debounce i zamek dla mapy czasów (inotify dostarcza
+zdarzenia z własnego wątku). Zdarzenia katalogów ignorowane — pliki w środku przychodzą
+własnymi CREATED, a observer i tak jest rekursywny. Ścieżki poza `watch_paths` odrzucane.
+
+**Testy.** `tests/test_watchdog_events.py`: 8 przypadków, 7 czerwonych na wersji przed zmianą.
+Regresji brak: `test_index_file_dual_write.py test_lock_resolution.py test_cli_status.py tests/`
+daje identyczny zbiór czerwieni (15) jak `origin/main`; liczba zielonych 143 → 151.
+
 ## [2026-12-12] Sync checkoutów czyta projects.json, nie tylko checkouts.list
 
 **Problem.** Timer `qdrant-sentinel-sync` przechodził po `~/sentinel/checkouts.list` i wychodził
