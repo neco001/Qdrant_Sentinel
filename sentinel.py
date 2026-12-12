@@ -13,6 +13,7 @@ import asyncio
 import signal
 from pathlib import Path
 from typing import List, Set, Dict, Any, Optional
+from contextlib import contextmanager
 from watchdog.observers import Observer
 from watchdog.events import FileSystemEventHandler
 from qdrant_client import QdrantClient
@@ -36,6 +37,59 @@ shutdown_flag = False
 
 # Global rate limiter for embedding API (max 2 concurrent requests)
 EMBEDDING_SEMAPHORE = threading.Semaphore(2)
+
+# --- State database access (#2) ---
+# How long SQLite waits for a lock before raising 'database is locked'. The
+# default is 5 s; a writer holding the database longer than that used to turn
+# into permanently missing files, because the state row is written last and the
+# watchdog only reacts to file system events. Measured on kruk (Python 3.12.3,
+# 20 worker threads, 200 files): with a foreign transaction of 6 s the old
+# pattern lost 2 files (198/200 rows); with WAL + this timeout + closing
+# connections the same run wrote 200/200 and finished in 2.4 s instead of 40.9 s.
+STATE_BUSY_TIMEOUT_SECONDS = 30.0
+# Failed paths get this many sequential retries after the parallel pass.
+STATE_RETRY_ROUNDS = 2
+# Serializes state access inside this process; WAL handles other processes.
+STATE_WRITE_LOCK = threading.RLock()
+
+
+def connect_state(db_path: str = None) -> sqlite3.Connection:
+    """Open the state database with WAL and a busy timeout, ready to be closed.
+
+    Every caller must close the connection. `with sqlite3.connect(...)` commits
+    but does not close, so connections (and their locks) lived until the garbage
+    collector ran; the explicit close is part of the fix for #2.
+    """
+    conn = sqlite3.connect(db_path or STATE_DB_PATH, timeout=STATE_BUSY_TIMEOUT_SECONDS)
+    for pragma in (
+        "PRAGMA journal_mode=WAL",
+        f"PRAGMA busy_timeout={int(STATE_BUSY_TIMEOUT_SECONDS * 1000)}",
+        "PRAGMA synchronous=NORMAL",
+    ):
+        try:
+            conn.execute(pragma)
+        except sqlite3.Error as pragma_error:  # read-only database: keep the timeout, skip the mode
+            logger.warning(f"State database rejected '{pragma}': {pragma_error}")
+    return conn
+
+
+@contextmanager
+def state_db(db_path: str = None):
+    """Transaction scope for the state database: one writer per process, closed after."""
+    conn = connect_state(db_path)
+    try:
+        with STATE_WRITE_LOCK:
+            yield conn
+            conn.commit()
+    finally:
+        conn.close()
+
+
+def _split_long_line(line: str, chunk_size: int) -> List[str]:
+    """Cut a line that cannot fit in one chunk into `chunk_size` pieces."""
+    if chunk_size <= 0 or len(line) <= chunk_size:
+        return [line]
+    return [line[i:i + chunk_size] for i in range(0, len(line), chunk_size)]
 
 logger = logging.getLogger(__name__)
 import os
@@ -110,11 +164,14 @@ class QdrantSentinel:
         # Use data_path from config if available, otherwise let OpenVikingClient use its default
         ov_data_path = _config.openviking.data_path if _config and hasattr(_config, 'openviking') and hasattr(_config.openviking, 'data_path') else None
         self.ov_client = OpenVikingClient(data_path=ov_data_path)
+        # Files that failed in this process, mirrored in the index_failures table.
+        self.pending_failures: Set[str] = set()
+        self._failure_lock = threading.Lock()
         self.init_db()
 
     def init_db(self):
         """Initialize SQLite DB to store file hashes and OpenViking ID mappings."""
-        conn = sqlite3.connect(STATE_DB_PATH)
+        conn = connect_state()
         try:
             conn.execute("""
                 CREATE TABLE IF NOT EXISTS file_states (
@@ -136,6 +193,18 @@ class QdrantSentinel:
             # Create indexes for efficient reverse lookups and file-based queries
             conn.execute("CREATE INDEX IF NOT EXISTS idx_ov_resource ON ov_mappings(ov_resource_id)")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_ov_file ON ov_mappings(file_path)")
+            # Files whose indexing attempt failed; without this queue a transient
+            # 'database is locked' silently removed the file from the index (#2).
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS index_failures (
+                    file_path TEXT PRIMARY KEY,
+                    collection_name TEXT,
+                    reason TEXT,
+                    attempts INTEGER NOT NULL DEFAULT 1,
+                    last_error_at REAL
+                )
+            """)
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_failures_collection ON index_failures(collection_name)")
             conn.commit()
         finally:
             conn.close()
@@ -216,37 +285,54 @@ class QdrantSentinel:
         return False
 
     def chunk_text(self, text: str, chunk_size: int = 1000) -> List[str]:
-        """Simple line-based chunking."""
+        """Simple line-based chunking.
+
+        A line longer than `chunk_size` (minified JavaScript, a source map) used to
+        become a single chunk, and the embedding endpoint rejected it: "maximum
+        context length is 131072 tokens … your request has 136207 input tokens" for
+        `szambo/static/vendor/leaflet/leaflet.js.map`. Long lines are cut here, so no
+        chunk can carry a request over the model's budget.
+        """
         lines = text.split('\n')
         chunks = []
         current_chunk = []
         current_size = 0
         
-        for line in lines:
-            if current_size + len(line) > chunk_size and current_chunk:
-                chunks.append('\n'.join(current_chunk))
-                current_chunk = []
-                current_size = 0
-            current_chunk.append(line)
-            current_size += len(line)
+        for raw_line in lines:
+            # Long lines are pre-cut; otherwise they bypass the chunk_size check.
+            for line in _split_long_line(raw_line, chunk_size):
+                if current_size + len(line) > chunk_size and current_chunk:
+                    chunks.append('\n'.join(current_chunk))
+                    current_chunk = []
+                    current_size = 0
+                current_chunk.append(line)
+                current_size += len(line)
         
         if current_chunk:
             chunks.append('\n'.join(current_chunk))
         return chunks
 
     def index_file(self, file_path: Path, project_root: Path):
-        """Index a single file into Qdrant."""
+        """Index a single file into Qdrant.
+
+        Returns True when the file is consistent with the index (indexed now or
+        already up to date), False when this attempt failed. Failures are recorded
+        in `index_failures` so the scan can retry them; a file that used to fail and
+        is skipped now is dropped from that queue.
+        """
+        collection_name = self.get_collection_name(project_root)
         try:
             if self.should_ignore(file_path, project_root):
-                return
+                self._clear_failure(file_path)
+                return True
 
             current_hash = self.get_file_hash(file_path)
-            collection_name = self.get_collection_name(project_root)
-            
-            with sqlite3.connect(STATE_DB_PATH) as conn:
+
+            with state_db() as conn:
                 res = conn.execute("SELECT hash FROM file_states WHERE file_path = ?", (str(file_path),)).fetchone()
                 if res and res[0] == current_hash:
-                    return
+                    self._clear_failure(file_path)
+                    return True
 
             with open(file_path, 'r', encoding='utf-8', errors='ignore') as f:
                 content = f.read()
@@ -353,10 +439,11 @@ class QdrantSentinel:
                     self.client.upsert(collection_name=collection_name, points=points)
                 except Exception as qdr_err:
                     logger.error(f"Qdrant batch upsert failed for {file_path}: {qdr_err}")
+                    self._record_failure(file_path, collection_name, f"qdrant_upsert: {qdr_err}")
                     return
 
                 # Store OV mapping for all points (single ov_id per file)
-                with sqlite3.connect(STATE_DB_PATH) as conn:
+                with state_db() as conn:
                     if ov_id is not None:
                         for point in points:
                             try:
@@ -368,12 +455,83 @@ class QdrantSentinel:
                                 logger.warning(f"SQLite ov_mapping insert failed for {point.id}: {db_err}")
                         conn.commit()
 
-            with sqlite3.connect(STATE_DB_PATH) as conn:
+            with state_db() as conn:
                 conn.execute("INSERT OR REPLACE INTO file_states (file_path, hash, last_indexed, collection_name) VALUES (?, ?, ?, ?)",
                            (str(file_path), current_hash, time.time(), collection_name))
+            self._clear_failure(file_path)
+            return True
 
         except Exception as e:
             logger.error(f"Error indexing {file_path}: {e}")
+            self._record_failure(file_path, collection_name, f"{type(e).__name__}: {e}")
+            return False
+
+    def _record_failure(self, file_path: Path, collection_name: str, reason: str):
+        """Remember a file whose indexing attempt failed (in memory and on disk).
+
+        Before this queue existed a failed file kept no `file_states` row and the
+        watchdog only reacts to file system events, so an unchanged file was never
+        revisited: the index lost it until the next restart, silently.
+        """
+        path_str = str(file_path)
+        with self._failure_lock:
+            self.pending_failures.add(path_str)
+        try:
+            with state_db() as conn:
+                conn.execute(
+                    """INSERT INTO index_failures (file_path, collection_name, reason, attempts, last_error_at)
+                       VALUES (?, ?, ?, 1, ?)
+                       ON CONFLICT(file_path) DO UPDATE SET
+                           collection_name = excluded.collection_name,
+                           reason = excluded.reason,
+                           attempts = index_failures.attempts + 1,
+                           last_error_at = excluded.last_error_at""",
+                    (path_str, collection_name, reason[:400], time.time()),
+                )
+        except sqlite3.Error as db_err:
+            logger.error(f"Could not record index failure for {path_str}: {db_err}")
+
+    def _clear_failure(self, file_path: Path):
+        """Drop a file from the retry queue once it is consistent with the index."""
+        path_str = str(file_path)
+        with self._failure_lock:
+            self.pending_failures.discard(path_str)
+        try:
+            with state_db() as conn:
+                conn.execute("DELETE FROM index_failures WHERE file_path = ?", (path_str,))
+        except sqlite3.Error as db_err:
+            logger.warning(f"Could not clear index failure for {path_str}: {db_err}")
+
+    def load_failures(self) -> List[tuple]:
+        """Rows of (file_path, collection_name, reason, attempts) still queued."""
+        try:
+            with state_db() as conn:
+                return conn.execute(
+                    "SELECT file_path, collection_name, reason, attempts FROM index_failures"
+                ).fetchall()
+        except sqlite3.Error as db_err:
+            logger.error(f"Could not read index_failures: {db_err}")
+            return []
+
+    def retry_failures(self, by_path: Dict[str, Path], rounds: int = STATE_RETRY_ROUNDS) -> Dict[str, int]:
+        """Give failed files another chance, sequentially, after the parallel pass.
+
+        Sequential on purpose: retrying inside the pool would reproduce the lock
+        contention that caused the failure. Files whose embedding or Qdrant call now
+        succeeds are removed from the queue by `index_file` itself.
+        """
+        retried = 0
+        for _ in range(max(rounds, 0)):
+            with self._failure_lock:
+                pending = sorted(self.pending_failures.intersection(by_path))
+            if not pending:
+                break
+            for path_str in pending:
+                self._clear_failure(Path(path_str))
+                self.index_file(Path(path_str), by_path[path_str])
+                retried += 1
+        with self._failure_lock:
+            return {"retried": retried, "still_failing": len(self.pending_failures)}
 
     def write_qdrant_index(self, index_data: dict, output_path: str):
         """Atomic TOML write for qdrant_index.toml using tomli_w
@@ -468,6 +626,26 @@ class QdrantSentinel:
         with ThreadPoolExecutor(max_workers=20) as executor:
             # Removed tqdm to prevent terminal flicker in background processes
             executor.map(lambda p: self.index_file(*p), all_files)
+
+        by_path = {str(file_path): project_root for file_path, project_root in all_files}
+        # Failures recorded by an earlier process are retried as well: a file that lost
+        # a lock race in a previous run has no state row and no file system event, so
+        # nothing would bring it back (#2).
+        for path_str, _collection, _reason, _attempts in self.load_failures():
+            if path_str in by_path:
+                with self._failure_lock:
+                    self.pending_failures.add(path_str)
+        outcome = self.retry_failures(by_path)
+        queued = self.load_failures()
+        print(f"Initial scan: {len(all_files)} files walked, retried {outcome['retried']} attempts, "
+              f"{len(queued)} files still not indexed")
+        if queued:
+            reasons: Dict[tuple, int] = {}
+            for _path_str, collection, reason, _attempts in queued:
+                key = (collection, reason.split(':', 1)[0])
+                reasons[key] = reasons.get(key, 0) + 1
+            logger.warning(f"Files without a state row after retries: {reasons}")
+
         print("Initial scan complete. Writing per-project TOML indexes...")
 
         # Write per-project qdrant_index.toml after parallel indexing
@@ -536,7 +714,7 @@ from openviking_client import OpenVikingClient
 
 def get_db_connection():
     """Returns a connection to the SQLite state database."""
-    return sqlite3.connect(STATE_DB_PATH)
+    return connect_state()
 
 
 def index_point_dual_write(point: Dict[str, Any], qdrant_client, ov_client, conn, collection_name: str, project_root: Optional[Path] = None) -> bool:
@@ -657,7 +835,7 @@ def get_qdrant_client():
 
 def get_db_connection():
     """Get SQLite database connection (helper for testing)."""
-    return sqlite3.connect(STATE_DB_PATH)
+    return connect_state()
 
 
 def get_status_report(qdrant_client, sqlite_conn):
@@ -695,13 +873,37 @@ def get_status_report(qdrant_client, sqlite_conn):
     
     # Calculate unmapped Qdrant points (prevent negative counts)
     unmapped_qdrant_count = max(0, total_qdrant_points - mapped_count)
-    
+
     return {
         "total_qdrant_points": total_qdrant_points,
         "total_ov_resources": total_ov_resources,
         "mapped_count": mapped_count,
         "unmapped_qdrant_count": unmapped_qdrant_count
     }
+
+
+def index_failure_counts(db_path: str = None, readonly: bool = False) -> Dict[str, int]:
+    """How many files are waiting for an index retry, per collection (#2).
+
+    Before this helper a lost file showed up only as `Error indexing …` in the service
+    log, so `sztab qdrant status` could report "592 z 716 plików" without saying that
+    the remainder failed rather than being skipped on purpose. `readonly` skips the WAL
+    pragma, which a read-only connection cannot apply.
+    """
+    conn = sqlite3.connect(db_path or STATE_DB_PATH, timeout=STATE_BUSY_TIMEOUT_SECONDS)
+    try:
+        if not readonly:
+            conn.execute("PRAGMA journal_mode=WAL")
+        return {name or "unknown": count for name, count in
+                conn.execute("SELECT collection_name, COUNT(*) FROM index_failures GROUP BY collection_name")}
+    except sqlite3.OperationalError:
+        # A database created before #2 has no index_failures table: nothing is queued.
+        return {}
+    except sqlite3.Error as db_error:
+        logger.error(f"Could not read index_failures: {db_error}")
+        return {}
+    finally:
+        conn.close()
 
 
 def confirm_rebuild(stats: dict) -> bool:

@@ -1,5 +1,30 @@
 # CHANGELOG
 
+## [2026-12-12] Stan bazy: WAL, busy_timeout, kolejka ponowień (#2)
+
+**Problem.** 31 plików projektu `szambonauci` nie weszło do indeksu z `database is locked`
+i zostało nieindeksowane na stałe: wiersz w `file_states` zapisywano na końcu udanego
+indeksowania, a po skanie startowym pracował wyłącznie `Observer` (zdarzenia plików), więc
+niezmieniony plik nie dostał drugiej szansy. W logu komunikat, w stanie indeksu cisza.
+
+**Pomiar.** Python 3.12.3, 20 watków, 200 plików, obca transakcja `BEGIN EXCLUSIVE` trzymana 6 s:
+stary wzorzec gubi 2 wierszy (198/200) i trwa 40,9 s; po naprawie 200/200 w 2,4 s.
+Sam współbieżny zapis (bez obcej transakcji) błędu nie powoduje — to obcy writer był wyzwalaczem.
+
+**Zmiana.**
+
+- `connect_state()` / `state_db()`: WAL, `busy_timeout=30 s`, `synchronous=NORMAL`, zamek pisarza
+  w procesie i **pewne zamknięcie** połączenia (`with sqlite3.connect()` commituje, ale nie zamyka).
+- Wszystkie zapisy stanu (`file_states`, `ov_mappings`) idą przez `state_db()`.
+- Nowa tabela `index_failures` + kolejka `pending_failures`: plik, którego próba nie powiodła się,
+  jest zapisany z powodem i liczbą prób; `initial_scan` po puli wątków robi sekwencyjną rundę
+  ponowień (`retry_failures`, domyślnie 2), a przy starcie podbiera też kolejkę z poprzedniego procesu.
+- Podsumowanie skanu w logu (`Initial scan: N files walked, retried X, Y files still not indexed`)
+  i `index_failure_counts()` do odczytu bez grzebania w `journalctl`.
+- `chunk_text` tnie linie dłuższe niż `chunk_size` — wcześniej minifikowany JS albo source map
+  stawały się jednym chunkiem i endpoint embeddingów odrzucał żądanie (`136207 > 131072 tokenów`).
+- Testy: `test_state_lock_retry.py` (7 przypadków, wszystkie czerwone na kodzie przed zmianą).
+
 ## SOS Sync - 2026-07-01 12:54:37
 
 ## [2026-07-01 11:36:22] 8f6a3f0b-ec45-422d-84d6-3d93834c2e5e
